@@ -1,0 +1,125 @@
+import argparse
+import base64
+import json
+import os
+import subprocess
+import sys
+from datetime import datetime
+
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
+
+POWERSHELL_SCRIPT = r"""
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+$now = Get-Date
+$rows = foreach ($p in (Get-Process -Name chrome, Code -ErrorAction SilentlyContinue | Sort-Object ProcessName, Id)) {
+    try {
+        $started = $p.StartTime
+        [PSCustomObject]@{
+            App = $p.ProcessName
+            Pid = $p.Id
+            Started = $started.ToString('yyyy-MM-dd HH:mm:ss')
+            ElapsedSeconds = [long][math]::Floor(($now - $started).TotalSeconds)
+            Status = ''
+        }
+    }
+    catch {
+        [PSCustomObject]@{
+            App = $p.ProcessName
+            Pid = $p.Id
+            Started = '확인 불가'
+            ElapsedSeconds = -1
+            Status = '권한 또는 시스템 제한'
+        }
+    }
+}
+ConvertTo-Json -InputObject @($rows) -Compress
+"""
+
+
+def get_processes():
+    encoded_script = base64.b64encode(
+        POWERSHELL_SCRIPT.encode("utf-16le")
+    ).decode("ascii")
+    result = subprocess.run(
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-EncodedCommand",
+            encoded_script,
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=True,
+    )
+    processes = json.loads(result.stdout)
+    return processes if isinstance(processes, list) else [processes]
+
+
+def format_elapsed(seconds):
+    days, seconds = divmod(seconds, 24 * 60 * 60)
+    hours, seconds = divmod(seconds, 60 * 60)
+    minutes, seconds = divmod(seconds, 60)
+    return f"{days}d {hours:02}:{minutes:02}:{seconds:02}"
+
+
+def app_row(name, processes):
+    readable = [process for process in processes if process["ElapsedSeconds"] >= 0]
+    if not processes:
+        return name, "-", "-", "실행 중 아님"
+    if not readable:
+        return name, "확인 불가", "확인 불가", "권한 또는 시스템 제한"
+
+    oldest = max(readable, key=lambda process: process["ElapsedSeconds"])
+    return (
+        name,
+        oldest["Started"],
+        format_elapsed(oldest["ElapsedSeconds"]),
+        f"실행 중 ({len(processes)}개 프로세스 중 가장 오래된 항목)",
+    )
+
+
+def display():
+    processes = get_processes()
+    chrome = [process for process in processes if process["App"].casefold() == "chrome"]
+    vscode = [process for process in processes if process["App"].casefold() == "code"]
+
+    os.system("cls")
+    print("Windows, Chrome, Visual Studio Code 시간\n")
+    print(f"{'항목':<24} {'현재/시작 시각':<20} {'경과 시간':<16} 상태")
+    print("-" * 90)
+    print(f"{'Windows 현재 시각':<24} {datetime.now():%Y-%m-%d %H:%M:%S} {'-':<16} 시스템 시각")
+    for row in (app_row("Chrome", chrome), app_row("Visual Studio Code", vscode)):
+        print(f"{row[0]:<24} {row[1]:<20} {row[2]:<16} {row[3]}")
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Windows, Chrome, Visual Studio Code의 시각을 한 번 표시합니다."
+    )
+    parser.parse_args()
+
+    try:
+        display()
+    except subprocess.CalledProcessError as error:
+        message = error.stderr.strip() or str(error)
+        print(f"PowerShell에서 프로세스 정보를 읽지 못했습니다: {message}", file=sys.stderr)
+        return 1
+    except FileNotFoundError:
+        print("powershell.exe를 찾을 수 없습니다. Windows PowerShell을 확인하세요.", file=sys.stderr)
+        return 1
+    except json.JSONDecodeError as error:
+        print(f"PowerShell 응답을 해석하지 못했습니다: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
